@@ -1,45 +1,45 @@
 package protocol
 
-import "github.com/anh300320/araft/internal/raft/common"
+import "github.com/anh300320/araft/internal/raft/types"
 
 type VoteRequest struct {
-	CandidateID  common.ServerID
-	Term         common.Term
-	LastLogIndex common.LogIndex
-	LastLogTerm  common.Term
+	CandidateID  types.ServerID
+	Term         types.Term
+	LastLogIndex types.LogIndex
+	LastLogTerm  types.Term
 }
 
 type VoteResponse struct {
-	Term        common.Term
+	Term        types.Term
 	VoteGranted bool
 }
 
 type AppendEntriesRequest struct {
-	Term              common.Term
-	MasterID          common.ServerID
-	PrevLogIndex      common.LogIndex
-	PrevLogTerm       common.Term
-	LeaderCommitIndex common.LogIndex
-	LogEntry          []common.LogEntry
+	Term              types.Term
+	MasterID          types.ServerID
+	PrevLogIndex      types.LogIndex
+	PrevLogTerm       types.Term
+	LeaderCommitIndex types.LogIndex
+	LogEntry          []types.LogEntry
 }
 
 type AppendEntriesResponse struct {
-	Term        common.Term
+	Term        types.Term
 	IsSucceeded bool
 
-	LastLogIndex common.LogIndex
-	LastLogTerm  common.Term
+	LastLogIndex types.LogIndex
+	LastLogTerm  types.Term
 }
 
 type PreVoteRequest struct {
-	HypotheticalTerm common.Term
-	ServerID         common.ServerID
-	LastLogIndex     common.LogIndex
-	LastLogTerm      common.Term
+	HypotheticalTerm types.Term
+	ServerID         types.ServerID
+	LastLogIndex     types.LogIndex
+	LastLogTerm      types.Term
 }
 
 type PreVoteResponse struct {
-	Term    common.Term
+	Term    types.Term
 	Granted bool
 }
 

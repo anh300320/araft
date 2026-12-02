@@ -1,30 +1,29 @@
-package states
+package raft
 
 import (
 	"time"
 
-	"github.com/anh300320/araft/internal/raft"
 	"github.com/anh300320/araft/internal/raft/protocol"
 	"go.uber.org/zap"
 )
 
 type Follower struct {
-	raft *raft.Raft
+	raft *Raft
 
 	timer     *time.Timer
 	isRunning bool
 
-	transition      chan *raft.ChangeStateEvent
+	transition      chan *ChangeStateEvent
 	timerResetEvent chan struct{}
 	stopSignal      chan struct{}
 	done            chan struct{}
 }
 
-func NewFollower(r *raft.Raft) *Follower {
+func newFollower(r *Raft) *Follower {
 	return &Follower{
 		raft:            r,
 		isRunning:       false,
-		transition:      make(chan *raft.ChangeStateEvent),
+		transition:      make(chan *ChangeStateEvent),
 		timerResetEvent: make(chan struct{}),
 		stopSignal:      make(chan struct{}),
 		done:            make(chan struct{}),
@@ -44,21 +43,21 @@ func (f *Follower) run() {
 		f.isRunning = false
 	}()
 	f.isRunning = true
-	f.raft.Logger().Info("follower running...")
+	f.raft.log().Info("follower running...")
 	f.monitorHeartBeat()
-	f.raft.Logger().Info("follower stopped...")
+	f.raft.log().Info("follower stopped...")
 }
 
 func (f *Follower) IsRunning() bool {
 	return f.isRunning
 }
 
-func (f *Follower) GetTransition() chan *raft.ChangeStateEvent {
+func (f *Follower) GetTransition() chan *ChangeStateEvent {
 	return f.transition
 }
 
 func (f *Follower) monitorHeartBeat() {
-	f.timer = time.NewTimer(f.raft.RandomElectionTimeout())
+	f.timer = time.NewTimer(f.raft.randomElectionTimeout())
 	defer f.timer.Stop()
 	for {
 		select {
@@ -73,34 +72,30 @@ func (f *Follower) monitorHeartBeat() {
 }
 
 func (f *Follower) startElection() {
-	nextState := &PreCandidate{
-		raft:       f.raft,
-		transition: make(chan *raft.ChangeStateEvent),
-		stopSignal: make(chan struct{}),
-	}
-	f.transition <- &raft.ChangeStateEvent{
+	nextState := newPreCandidate(f.raft)
+	f.transition <- &ChangeStateEvent{
 		NextState: nextState,
-		Term:      f.raft.GetCurrentTerm(),
+		Term:      f.raft.currentTerm,
 	}
 }
 
-func (f *Follower) HandleAppendEntries(request protocol.AppendEntriesRequest) (*raft.ChangeStateEvent, protocol.AppendEntriesResponse, error) {
+func (f *Follower) HandleAppendEntries(request protocol.AppendEntriesRequest) (*ChangeStateEvent, protocol.AppendEntriesResponse, error) {
 	f.timerResetEvent <- struct{}{}
-	lastLogEntry := f.raft.GetLatestLogEntry()
+	lastLogEntry := f.raft.latestLogEntry()
 	response := protocol.AppendEntriesResponse{
 		IsSucceeded:  false,
-		Term:         f.raft.GetCurrentTerm(),
+		Term:         f.raft.currentTerm,
 		LastLogIndex: lastLogEntry.Index,
 		LastLogTerm:  lastLogEntry.Term,
 	}
-	if f.raft.GetCurrentTerm() < request.Term {
-		return &raft.ChangeStateEvent{
-			NextState: NewFollower(f.raft),
+	if f.raft.currentTerm < request.Term {
+		return &ChangeStateEvent{
+			NextState: newFollower(f.raft),
 			Term:      request.Term,
 		}, response, nil
 	}
 
-	if f.raft.GetCurrentTerm() > request.Term {
+	if f.raft.currentTerm > request.Term {
 		return nil, response, nil
 	}
 
@@ -108,72 +103,72 @@ func (f *Follower) HandleAppendEntries(request protocol.AppendEntriesRequest) (*
 	return nil, response, nil
 }
 
-func (f *Follower) HandleVote(request protocol.VoteRequest) (*raft.ChangeStateEvent, protocol.VoteResponse, error) {
-	f.raft.Logger().Info(
+func (f *Follower) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, protocol.VoteResponse, error) {
+	f.raft.log().Info(
 		"handling vote request", zap.Int32("request_term", request.Term),
 		zap.Int("candidate_id", int(request.CandidateID)),
-		zap.Int("current_term", int(f.raft.GetCurrentTerm())),
+		zap.Int("current_term", int(f.raft.currentTerm)),
 	)
-	if request.Term < f.raft.GetCurrentTerm() {
+	if request.Term < f.raft.currentTerm {
 		return nil, protocol.VoteResponse{
-			Term:        f.raft.GetCurrentTerm(),
+			Term:        f.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
-	if request.Term > f.raft.GetCurrentTerm() {
-		return &raft.ChangeStateEvent{
+	if request.Term > f.raft.currentTerm {
+		return &ChangeStateEvent{
 			Term:      request.Term,
-			NextState: NewFollower(f.raft),
+			NextState: newFollower(f.raft),
 		}, protocol.VoteResponse{}, nil
 	}
 
-	if !f.raft.IsAbleToVoteFor(request.CandidateID) {
+	if !f.raft.canVoteFor(request.CandidateID) {
 		return nil, protocol.VoteResponse{
-			Term:        f.raft.GetCurrentTerm(),
+			Term:        f.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
-	latestLogEntry := f.raft.GetLatestLogEntry()
+	latestLogEntry := f.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||
 		(latestLogEntry.Term == request.LastLogTerm && latestLogEntry.Index <= request.LastLogIndex)
 
 	if isLogUpToDate {
-		err := f.raft.SetVotedFor(request.CandidateID)
+		err := f.raft.setVotedFor(request.CandidateID)
 		if err != nil {
-			f.raft.Logger().Error("failed to set voted for", zap.Int("candidate_id", int(request.CandidateID)), zap.Error(err))
+			f.raft.log().Error("failed to set voted for", zap.Int("candidate_id", int(request.CandidateID)), zap.Error(err))
 			return nil, protocol.VoteResponse{
-				Term:        f.raft.GetCurrentTerm(),
+				Term:        f.raft.currentTerm,
 				VoteGranted: false,
 			}, err
 		}
 		f.timerResetEvent <- struct{}{}
 
-		f.raft.Logger().Info("grant vote for candidate", zap.Int("candidate_id", int(request.CandidateID)), zap.Error(err))
+		f.raft.log().Info("grant vote for candidate", zap.Int("candidate_id", int(request.CandidateID)), zap.Error(err))
 		return nil, protocol.VoteResponse{
-			Term:        f.raft.GetCurrentTerm(),
+			Term:        f.raft.currentTerm,
 			VoteGranted: true,
 		}, nil
 	}
 
-	f.raft.Logger().Info("refuse to grant vote for candidate", zap.Int("candidate_id", int(request.CandidateID)))
+	f.raft.log().Info("refuse to grant vote for candidate", zap.Int("candidate_id", int(request.CandidateID)))
 	return nil, protocol.VoteResponse{
-		Term:        f.raft.GetCurrentTerm(),
+		Term:        f.raft.currentTerm,
 		VoteGranted: false,
 	}, nil
 }
 
-func (f *Follower) HandlePreVote(request protocol.PreVoteRequest) (*raft.ChangeStateEvent, protocol.PreVoteResponse, error) {
+func (f *Follower) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
 
-	isNewTerm := f.raft.GetCurrentTerm() < request.HypotheticalTerm
+	isNewTerm := f.raft.currentTerm < request.HypotheticalTerm
 
-	latestLogEntry := f.raft.GetLatestLogEntry()
+	latestLogEntry := f.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||
 		(latestLogEntry.Term == request.LastLogTerm && latestLogEntry.Index <= request.LastLogIndex)
 
 	return nil, protocol.PreVoteResponse{
-		Term:    f.raft.GetCurrentTerm(),
+		Term:    f.raft.currentTerm,
 		Granted: isNewTerm && isLogUpToDate,
 	}, nil
 }
@@ -183,8 +178,8 @@ func (f *Follower) HandleClientAppendEntry(request protocol.ClientAppendEntryReq
 }
 
 func (f *Follower) resetElectionTimer() {
-	timeout := f.raft.RandomElectionTimeout()
-	f.raft.Logger().Info("Resetting election timer", zap.Int("timeout_ms", int(timeout.Milliseconds())))
+	timeout := f.raft.randomElectionTimeout()
+	f.raft.log().Info("Resetting election timer", zap.Int("timeout_ms", int(timeout.Milliseconds())))
 	f.timer.Reset(timeout)
 }
 

@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
 	"time"
 
-	"github.com/anh300320/araft/internal/raft/common"
 	"github.com/anh300320/araft/internal/raft/protocol"
 	"go.uber.org/zap"
 )
@@ -86,7 +87,7 @@ func (t *HttpTransport) SendAppendEntries(other Transport, request protocol.Appe
 		zap.String("address", other.GetAddress()),
 	)
 	var appendEntriesResponse protocol.AppendEntriesResponse
-	appendEntriesEndpoint, err := common.BuildURL(other.GetAddress(), "/entries")
+	appendEntriesEndpoint, err := buildURL(other.GetAddress(), "/entries")
 	if err != nil {
 		return appendEntriesResponse, err
 	}
@@ -125,7 +126,7 @@ func (t *HttpTransport) SendVote(other Transport, request protocol.VoteRequest) 
 		return voteResponse, fmt.Errorf("failed to marshal VoteRequest: %w", err)
 	}
 
-	voteEndpointURL, err := common.BuildURL(other.GetAddress(), "/votes")
+	voteEndpointURL, err := buildURL(other.GetAddress(), "/votes")
 	if err != nil {
 		return voteResponse, fmt.Errorf("failed to build vote endpoint URL: %w", err)
 	}
@@ -212,7 +213,7 @@ func (t *HttpTransport) SendPreVote(other Transport, request protocol.PreVoteReq
 		return protocol.PreVoteResponse{}, ErrSerializeMessage
 	}
 	var preVoteResponse protocol.PreVoteResponse
-	preVoteEndpoint, err := common.BuildURL(other.GetAddress(), "/prevotes")
+	preVoteEndpoint, err := buildURL(other.GetAddress(), "/prevotes")
 	if err != nil {
 		t.logger.Error("failed to form prevote endpoint URL", zap.String("host", other.GetAddress()), zap.Error(err))
 		return preVoteResponse, nil
@@ -239,4 +240,13 @@ func (t *HttpTransport) SendPreVote(other Transport, request protocol.PreVoteReq
 	}
 	t.logger.Info("received pre-vote response", zap.Int32("term", int32(preVoteResponse.Term)), zap.Bool("granted", preVoteResponse.Granted))
 	return preVoteResponse, nil
+}
+
+func buildURL(host string, endpoint string) (string, error) {
+	hostURL, err := url.Parse(host)
+	if err != nil {
+		return "", fmt.Errorf("failed to build host URL: %w", err)
+	}
+	hostURL.Path = path.Join(hostURL.Path, endpoint)
+	return hostURL.String(), nil
 }
