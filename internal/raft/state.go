@@ -1,8 +1,8 @@
 package raft
 
 import (
-	"github.com/anh300320/araft/internal/raft/common"
 	"github.com/anh300320/araft/internal/raft/protocol"
+	"github.com/anh300320/araft/internal/raft/types"
 )
 
 type State interface {
@@ -19,6 +19,6 @@ type State interface {
 
 type ChangeStateEvent struct {
 	NextState State
-	Term      common.Term
-	VotedFor  common.ServerID
+	Term      types.Term
+	VotedFor  types.ServerID
 }

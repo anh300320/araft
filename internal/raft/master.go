@@ -1,4 +1,4 @@
-package states
+package raft
 
 import (
 	"errors"
@@ -6,10 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anh300320/araft/internal/raft"
-	"github.com/anh300320/araft/internal/raft/common"
 	"github.com/anh300320/araft/internal/raft/protocol"
 	"github.com/anh300320/araft/internal/raft/transport"
+	"github.com/anh300320/araft/internal/raft/types"
 	"go.uber.org/zap"
 )
 
@@ -17,30 +16,30 @@ var ErrBroadcastTimeout = errors.New("timeout while broadcasting")
 
 type Master struct {
 	// Volatile states for leaders
-	raft *raft.Raft
+	raft *Raft
 
 	heartBeatTimer *time.Timer
 	isRunning      bool
 
-	transition chan *raft.ChangeStateEvent
+	transition chan *ChangeStateEvent
 	stopSignal chan struct{}
 	done       chan struct{}
 
-	followers map[common.ServerID]FollowerInfo
+	followers map[types.ServerID]FollowerInfo
 }
 
-func NewMaster(r *raft.Raft) *Master {
-	followers := map[common.ServerID]FollowerInfo{}
-	for _, peer := range r.GetPeers() {
-		followers[peer.GetServerID()] = FollowerInfo{
-			serverID: peer.GetServerID(),
+func newMaster(r *Raft) *Master {
+	followers := map[types.ServerID]FollowerInfo{}
+	for _, peer := range r.peers {
+		followers[peer.serverID] = FollowerInfo{
+			serverID: peer.serverID,
 			synced:   false,
 		}
 	}
 	return &Master{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *raft.ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 		followers:  followers,
@@ -62,51 +61,51 @@ func (m *Master) IsRunning() bool {
 	return m.isRunning
 }
 
-func (m *Master) GetTransition() chan *raft.ChangeStateEvent {
+func (m *Master) GetTransition() chan *ChangeStateEvent {
 	return m.transition
 }
 
-func (m *Master) HandleAppendEntries(request protocol.AppendEntriesRequest) (*raft.ChangeStateEvent, protocol.AppendEntriesResponse, error) {
-	if request.Term > m.raft.GetCurrentTerm() {
-		nextState := NewFollower(m.raft)
-		return &raft.ChangeStateEvent{
+func (m *Master) HandleAppendEntries(request protocol.AppendEntriesRequest) (*ChangeStateEvent, protocol.AppendEntriesResponse, error) {
+	if request.Term > m.raft.currentTerm {
+		nextState := newFollower(m.raft)
+		return &ChangeStateEvent{
 			NextState: nextState,
 			Term:      request.Term,
 		}, protocol.AppendEntriesResponse{}, nil
 	}
 
-	if request.Term == m.raft.GetCurrentTerm() {
-		m.raft.Logger().Fatal("detected another leader with the same term", zap.Int64("peer_node_id", int64(int(request.MasterID))))
+	if request.Term == m.raft.currentTerm {
+		m.raft.log().Fatal("detected another leader with the same term", zap.Int64("peer_node_id", int64(int(request.MasterID))))
 	}
 
 	return nil, protocol.AppendEntriesResponse{
-		Term:        m.raft.GetCurrentTerm(),
+		Term:        m.raft.currentTerm,
 		IsSucceeded: false,
 	}, nil
 }
 
-func (m *Master) HandleVote(request protocol.VoteRequest) (*raft.ChangeStateEvent, protocol.VoteResponse, error) {
-	if request.Term <= m.raft.GetCurrentTerm() {
+func (m *Master) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, protocol.VoteResponse, error) {
+	if request.Term <= m.raft.currentTerm {
 		return nil, protocol.VoteResponse{
-			Term:        m.raft.GetCurrentTerm(),
+			Term:        m.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
 	// Reaching here means the Candidate's term is greater than self term.
-	nextState := NewFollower(m.raft)
-	return &raft.ChangeStateEvent{
+	nextState := newFollower(m.raft)
+	return &ChangeStateEvent{
 		NextState: nextState,
 		Term:      request.Term,
 	}, protocol.VoteResponse{}, nil
 }
 
-func (m *Master) HandlePreVote(request protocol.PreVoteRequest) (*raft.ChangeStateEvent, protocol.PreVoteResponse, error) {
+func (m *Master) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
 	return nil, protocol.PreVoteResponse{}, nil
 }
 
 func (m *Master) maintainHeartBeat() {
-	heartBeatInterval := m.raft.RandomElectionTimeout() / 3
+	heartBeatInterval := m.raft.randomElectionTimeout() / 3
 	m.heartBeatTimer = time.NewTimer(0) // Set to 0 so the heart beat will be fired immediately
 	defer m.heartBeatTimer.Stop()
 
@@ -129,9 +128,9 @@ func (m *Master) maintainHeartBeat() {
 }
 
 func (m *Master) handleHeartBeatResponse(response protocol.AppendEntriesResponse) {
-	if response.Term > m.raft.GetCurrentTerm() {
-		nextState := NewFollower(m.raft)
-		m.transition <- &raft.ChangeStateEvent{
+	if response.Term > m.raft.currentTerm {
+		nextState := newFollower(m.raft)
+		m.transition <- &ChangeStateEvent{
 			NextState: nextState,
 			Term:      response.Term,
 		}
@@ -139,35 +138,35 @@ func (m *Master) handleHeartBeatResponse(response protocol.AppendEntriesResponse
 }
 
 type broadcastResult struct {
-	followerID common.ServerID
+	followerID types.ServerID
 	resp       protocol.AppendEntriesResponse
 	err        error
 }
 
 func (m *Master) broadcastHeartBeat() chan broadcastResult {
-	peers := m.raft.GetPeers()
-	t := m.raft.GetTransport()
+	peers := m.raft.peers
+	t := m.raft.transport
 	req := protocol.AppendEntriesRequest{
-		Term:              m.raft.GetCurrentTerm(),
-		MasterID:          m.raft.GetServerID(),
+		Term:              m.raft.currentTerm,
+		MasterID:          m.raft.serverID,
 		PrevLogIndex:      0, // TODO
 		PrevLogTerm:       0, // TODO
-		LeaderCommitIndex: m.raft.GetCommitIndex(),
-		LogEntry:          make([]common.LogEntry, 0),
+		LeaderCommitIndex: m.raft.commitIndex,
+		LogEntry:          make([]types.LogEntry, 0),
 	}
-	broadcastResultChan := make(chan broadcastResult, len(m.raft.GetPeers()))
+	broadcastResultChan := make(chan broadcastResult, len(m.raft.peers))
 	var wg sync.WaitGroup
 	for _, peer := range peers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			peerTransport := peer.GetTransport()
+			peerTransport := peer.transport
 			resp, err := t.SendAppendEntries(peerTransport, req)
 			if err != nil {
-				m.raft.Logger().Error("failed to send heartbeat", zap.String("address", peerTransport.GetAddress()), zap.Error(err))
+				m.raft.log().Error("failed to send heartbeat", zap.String("address", peerTransport.GetAddress()), zap.Error(err))
 			}
 			broadcastResultChan <- broadcastResult{
-				followerID: peer.GetServerID(),
+				followerID: peer.serverID,
 				resp:       resp,
 				err:        err,
 			}
@@ -182,7 +181,7 @@ func (m *Master) broadcastHeartBeat() chan broadcastResult {
 }
 
 func (m *Master) HandleClientAppendEntry(request protocol.ClientAppendEntryRequest) (protocol.ClientAppendEntryResponse, error) {
-	logEntry, err := m.raft.AppendLogEntry(request.Data)
+	logEntry, err := m.raft.appendLogEntry(request.Data)
 	if err != nil {
 		return protocol.ClientAppendEntryResponse{}, err
 	}
@@ -192,12 +191,12 @@ func (m *Master) HandleClientAppendEntry(request protocol.ClientAppendEntryReque
 
 	receivedCount := 0
 	grantedCount := 1
-	for receivedCount < len(m.followers) && grantedCount >= common.GetMajorityCount(len(m.followers)+1) {
+	for receivedCount < len(m.followers) && grantedCount >= m.raft.majority() {
 		select {
 		case broadcastResult := <-broadcastResultChan:
 			receivedCount += 1
 			if broadcastResult.err != nil {
-				m.raft.Logger().Error("failed to broadcast new entry to follower", zap.Int("followerID", int(broadcastResult.followerID)))
+				m.raft.log().Error("failed to broadcast new entry to follower", zap.Int("followerID", int(broadcastResult.followerID)))
 				continue
 			}
 			m.handleAppendEntriesResponse(broadcastResult.followerID, broadcastResult.resp)
@@ -220,14 +219,14 @@ func (m *Master) Stop() {
 }
 
 type FollowerInfo struct {
-	serverID     common.ServerID
+	serverID     types.ServerID
 	synced       bool
-	lastLogIndex common.LogIndex
-	lastLogTerm  common.Term
+	lastLogIndex types.LogIndex
+	lastLogTerm  types.Term
 }
 
-func (m *Master) broadcastClientAppendEntry(logEntry common.LogEntry) chan broadcastResult {
-	peers := m.raft.GetPeers()
+func (m *Master) broadcastClientAppendEntry(logEntry types.LogEntry) chan broadcastResult {
+	peers := m.raft.peers
 	resultChan := make(chan broadcastResult, len(peers))
 	var wg sync.WaitGroup
 	for _, peer := range peers {
@@ -236,14 +235,14 @@ func (m *Master) broadcastClientAppendEntry(logEntry common.LogEntry) chan broad
 			defer wg.Done()
 			resp, err := m.appendEntries(peer, logEntry)
 			if err != nil {
-				m.raft.Logger().Error(
+				m.raft.log().Error(
 					"failed to replicate log to peer = %d, err = %w",
-					zap.Int32("follower_id", peer.GetServerID()),
+					zap.Int32("follower_id", peer.serverID),
 					zap.Error(err),
 				)
 			}
 			resultChan <- broadcastResult{
-				followerID: peer.GetServerID(),
+				followerID: peer.serverID,
 				resp:       resp,
 				err:        err,
 			}
@@ -258,9 +257,9 @@ func (m *Master) broadcastClientAppendEntry(logEntry common.LogEntry) chan broad
 	return resultChan
 }
 
-func (m *Master) appendEntries(peer raft.Peer, clientNewLogEntry common.LogEntry) (protocol.AppendEntriesResponse, error) {
-	followerInfo := m.followers[peer.GetServerID()]
-	followerTransport := peer.GetTransport()
+func (m *Master) appendEntries(peer Peer, clientNewLogEntry types.LogEntry) (protocol.AppendEntriesResponse, error) {
+	followerInfo := m.followers[peer.serverID]
+	followerTransport := peer.transport
 
 	// Sync the logs of the follower with the current master.
 	if !followerInfo.synced {
@@ -271,20 +270,20 @@ func (m *Master) appendEntries(peer raft.Peer, clientNewLogEntry common.LogEntry
 	}
 
 	// Replicate logs.
-	logEntries, err := m.raft.GetLogEntriesStartAt(followerInfo.lastLogIndex+1, int(clientNewLogEntry.Index-followerInfo.lastLogIndex))
+	logEntries, err := m.raft.logEntriesStartAt(followerInfo.lastLogIndex+1, int(clientNewLogEntry.Index-followerInfo.lastLogIndex))
 	if err != nil {
 		return protocol.AppendEntriesResponse{}, err
 	}
 	req := protocol.AppendEntriesRequest{
-		Term:              m.raft.GetCurrentTerm(),
-		MasterID:          m.raft.GetServerID(),
+		Term:              m.raft.currentTerm,
+		MasterID:          m.raft.serverID,
 		PrevLogIndex:      followerInfo.lastLogIndex,
 		PrevLogTerm:       followerInfo.lastLogTerm,
-		LeaderCommitIndex: m.raft.GetCommitIndex(),
+		LeaderCommitIndex: m.raft.commitIndex,
 		LogEntry:          logEntries,
 	}
 
-	masterTransport := m.raft.GetTransport()
+	masterTransport := m.raft.transport
 	resp, err := masterTransport.SendAppendEntries(followerTransport, req)
 	if err != nil {
 		return protocol.AppendEntriesResponse{}, err
@@ -292,7 +291,7 @@ func (m *Master) appendEntries(peer raft.Peer, clientNewLogEntry common.LogEntry
 	return resp, nil
 }
 
-func (m *Master) handleAppendEntriesResponse(followerID common.ServerID, resp protocol.AppendEntriesResponse) {
+func (m *Master) handleAppendEntriesResponse(followerID types.ServerID, resp protocol.AppendEntriesResponse) {
 	followerInfo := m.followers[followerID]
 	followerInfo.lastLogIndex = resp.LastLogIndex
 	followerInfo.lastLogTerm = resp.LastLogTerm
@@ -305,14 +304,14 @@ type syncLogResult struct {
 }
 
 func (m *Master) syncLogWithFollower(followerTransport transport.Transport, followerInfo FollowerInfo) error {
-	masterTransport := m.raft.GetTransport()
+	masterTransport := m.raft.transport
 	nextReq := protocol.AppendEntriesRequest{
-		Term:              m.raft.GetCurrentTerm(),
-		MasterID:          m.raft.GetServerID(),
+		Term:              m.raft.currentTerm,
+		MasterID:          m.raft.serverID,
 		PrevLogIndex:      followerInfo.lastLogIndex,
 		PrevLogTerm:       followerInfo.lastLogTerm,
-		LeaderCommitIndex: m.raft.GetCommitIndex(),
-		LogEntry:          []common.LogEntry{},
+		LeaderCommitIndex: m.raft.commitIndex,
+		LogEntry:          []types.LogEntry{},
 	}
 	syncResult := syncLogResult{
 		isSynced: false,
@@ -335,7 +334,7 @@ func (m *Master) syncLogWithFollower(followerTransport transport.Transport, foll
 }
 
 func (m *Master) determineNextAppendEntriesRequest(resp protocol.AppendEntriesResponse) (syncLogResult, error) {
-	logEntries, err := m.raft.GetLogEntriesStartAt(resp.LastLogIndex, 1)
+	logEntries, err := m.raft.logEntriesStartAt(resp.LastLogIndex, 1)
 	if err != nil {
 		return syncLogResult{}, err
 	}
@@ -346,16 +345,16 @@ func (m *Master) determineNextAppendEntriesRequest(resp protocol.AppendEntriesRe
 	}
 
 	if len(logEntries) == 0 {
-		logEntries, err := m.raft.GetLogEntriesStartAt(m.raft.GetCommitIndex(), 1)
+		logEntries, err := m.raft.logEntriesStartAt(m.raft.commitIndex, 1)
 		if err != nil {
 			return syncLogResult{}, err
 		}
 		nextReq := protocol.AppendEntriesRequest{
-			Term:              m.raft.GetCurrentTerm(),
-			MasterID:          m.raft.GetServerID(),
+			Term:              m.raft.currentTerm,
+			MasterID:          m.raft.serverID,
 			PrevLogIndex:      resp.LastLogIndex,
 			PrevLogTerm:       resp.LastLogTerm,
-			LeaderCommitIndex: m.raft.GetCommitIndex(),
+			LeaderCommitIndex: m.raft.commitIndex,
 			LogEntry:          logEntries,
 		}
 		return syncLogResult{
@@ -366,11 +365,11 @@ func (m *Master) determineNextAppendEntriesRequest(resp protocol.AppendEntriesRe
 
 	// Reach here means len(logEntries) == 1 and logEntries[0].Term != resp.Term
 	nextReq := protocol.AppendEntriesRequest{
-		Term:              m.raft.GetCurrentTerm(),
-		MasterID:          m.raft.GetServerID(),
+		Term:              m.raft.currentTerm,
+		MasterID:          m.raft.serverID,
 		PrevLogIndex:      resp.LastLogIndex,
 		PrevLogTerm:       resp.LastLogTerm,
-		LeaderCommitIndex: m.raft.GetCommitIndex(),
+		LeaderCommitIndex: m.raft.commitIndex,
 		LogEntry:          logEntries,
 	}
 	return syncLogResult{

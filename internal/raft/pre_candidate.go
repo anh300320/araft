@@ -1,30 +1,29 @@
-package states
+package raft
 
 import (
 	"sync"
 	"time"
 
-	"github.com/anh300320/araft/internal/raft"
-	"github.com/anh300320/araft/internal/raft/common"
 	"github.com/anh300320/araft/internal/raft/protocol"
+	"github.com/anh300320/araft/internal/raft/types"
 	"go.uber.org/zap"
 )
 
 type PreCandidate struct {
-	raft *raft.Raft
+	raft *Raft
 
 	isRunning bool
 
-	transition chan *raft.ChangeStateEvent
+	transition chan *ChangeStateEvent
 	stopSignal chan struct{}
 	done       chan struct{}
 }
 
-func NewPreCandidate(r *raft.Raft) *PreCandidate {
+func newPreCandidate(r *Raft) *PreCandidate {
 	return &PreCandidate{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *raft.ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -36,41 +35,42 @@ func (p *PreCandidate) Run() {
 }
 
 func (p *PreCandidate) run() {
+	defer close(p.done)
 	defer close(p.transition)
 
-	p.raft.Logger().Info("pre-candidate running...")
+	p.raft.log().Info("pre-candidate running...")
 	responses := p.sendPreVoteRequests()
-	var nextState raft.State
-	nextTerm := p.raft.GetCurrentTerm()
+	var nextState State
+	nextTerm := p.raft.currentTerm
 	if p.promoteToCandidate(responses) {
-		nextState = NewCandidate(p.raft)
+		nextState = newCandidate(p.raft)
 		nextTerm = p.getHypotheticalTerm()
 	} else {
-		nextState = NewFollower(p.raft)
+		nextState = newFollower(p.raft)
 	}
-	p.transition <- &raft.ChangeStateEvent{
+	p.transition <- &ChangeStateEvent{
 		NextState: nextState,
 		Term:      nextTerm,
-		VotedFor:  p.raft.GetServerID(),
+		VotedFor:  p.raft.serverID,
 	}
-	p.raft.Logger().Info("reached here")
+	p.raft.log().Info("reached here")
 	<-p.stopSignal
-	p.raft.Logger().Info("pre-candidate stopped...")
+	p.raft.log().Info("pre-candidate stopped...")
 }
 
 func (p *PreCandidate) IsRunning() bool {
 	return p.isRunning
 }
 
-func (p *PreCandidate) GetTransition() chan *raft.ChangeStateEvent {
+func (p *PreCandidate) GetTransition() chan *ChangeStateEvent {
 	return p.transition
 }
 
 func (p *PreCandidate) sendPreVoteRequests() chan protocol.PreVoteResponse {
-	lastLogEntry := p.raft.GetLatestLogEntry()
-	responses := make(chan protocol.PreVoteResponse, len(p.raft.GetPeers()))
+	lastLogEntry := p.raft.latestLogEntry()
+	responses := make(chan protocol.PreVoteResponse, len(p.raft.peers))
 	var wg sync.WaitGroup
-	for _, peer := range p.raft.GetPeers() {
+	for _, peer := range p.raft.peers {
 		request := protocol.PreVoteRequest{
 			HypotheticalTerm: p.getHypotheticalTerm(),
 			LastLogIndex:     lastLogEntry.Index,
@@ -79,11 +79,11 @@ func (p *PreCandidate) sendPreVoteRequests() chan protocol.PreVoteResponse {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t := p.raft.GetTransport()
-			peerTransport := peer.GetTransport()
+			t := p.raft.transport
+			peerTransport := peer.transport
 			response, err := t.SendPreVote(peerTransport, request)
 			if err != nil {
-				p.raft.Logger().Error(
+				p.raft.log().Error(
 					"failed to send pre-vote request to",
 					zap.String("address", peerTransport.GetAddress()),
 					zap.Error(err),
@@ -97,7 +97,7 @@ func (p *PreCandidate) sendPreVoteRequests() chan protocol.PreVoteResponse {
 	go func() {
 		wg.Wait()
 		close(responses)
-		p.raft.Logger().Info("responses channel closed")
+		p.raft.log().Info("responses channel closed")
 	}()
 
 	return responses
@@ -106,15 +106,15 @@ func (p *PreCandidate) sendPreVoteRequests() chan protocol.PreVoteResponse {
 func (p *PreCandidate) promoteToCandidate(responses chan protocol.PreVoteResponse) bool {
 	successCount := 1
 	receivedCount := 0
-	electionTimer := time.NewTimer(p.raft.RandomElectionTimeout())
+	electionTimer := time.NewTimer(p.raft.randomElectionTimeout())
 	for {
 		select {
 		case resp, ok := <-responses:
-			p.raft.Logger().Info("reponses channel status", zap.Bool("status", ok))
+			p.raft.log().Info("reponses channel status", zap.Bool("status", ok))
 			receivedCount += 1
 			if resp.Granted {
 				successCount += 1
-				if successCount >= common.GetMajorityCount(len(p.raft.GetPeers())+1) {
+				if successCount >= p.raft.majority() {
 					return true
 				}
 			}
@@ -129,17 +129,17 @@ func (p *PreCandidate) promoteToCandidate(responses chan protocol.PreVoteRespons
 	}
 }
 
-func (p *PreCandidate) HandleAppendEntries(request protocol.AppendEntriesRequest) (*raft.ChangeStateEvent, protocol.AppendEntriesResponse, error) {
-	lastLogEntry := p.raft.GetLatestLogEntry()
+func (p *PreCandidate) HandleAppendEntries(request protocol.AppendEntriesRequest) (*ChangeStateEvent, protocol.AppendEntriesResponse, error) {
+	lastLogEntry := p.raft.latestLogEntry()
 	response := protocol.AppendEntriesResponse{
-		Term:         p.raft.GetCurrentTerm(),
+		Term:         p.raft.currentTerm,
 		IsSucceeded:  false,
 		LastLogIndex: lastLogEntry.Index,
 		LastLogTerm:  lastLogEntry.Term,
 	}
-	if p.raft.GetCurrentTerm() <= request.Term {
-		return &raft.ChangeStateEvent{
-			NextState: NewFollower(p.raft),
+	if p.raft.currentTerm <= request.Term {
+		return &ChangeStateEvent{
+			NextState: newFollower(p.raft),
 			Term:      request.Term,
 		}, response, nil
 	}
@@ -147,51 +147,51 @@ func (p *PreCandidate) HandleAppendEntries(request protocol.AppendEntriesRequest
 	return nil, response, nil
 }
 
-func (p *PreCandidate) HandleVote(request protocol.VoteRequest) (*raft.ChangeStateEvent, protocol.VoteResponse, error) {
-	if request.Term < p.raft.GetCurrentTerm() {
+func (p *PreCandidate) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, protocol.VoteResponse, error) {
+	if request.Term < p.raft.currentTerm {
 		return nil, protocol.VoteResponse{
-			Term:        p.raft.GetCurrentTerm(),
+			Term:        p.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
 	// Revert to follower if the Candidate's term >= self term.
-	if request.Term > p.raft.GetCurrentTerm() {
-		nextState := NewFollower(p.raft)
-		return &raft.ChangeStateEvent{
+	if request.Term > p.raft.currentTerm {
+		nextState := newFollower(p.raft)
+		return &ChangeStateEvent{
 			NextState: nextState,
 			Term:      request.Term,
 		}, protocol.VoteResponse{}, nil
 	}
 
-	latestLogEntry := p.raft.GetLatestLogEntry()
+	latestLogEntry := p.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||
 		(latestLogEntry.Term == request.LastLogTerm && latestLogEntry.Index <= request.LastLogIndex)
-	if request.Term == p.raft.GetCurrentTerm() {
-		if isLogUpToDate && p.raft.IsAbleToVoteFor(request.CandidateID) {
-			err := p.raft.SetVotedFor(request.CandidateID)
+	if request.Term == p.raft.currentTerm {
+		if isLogUpToDate && p.raft.canVoteFor(request.CandidateID) {
+			err := p.raft.setVotedFor(request.CandidateID)
 			if err != nil {
-				return nil, protocol.VoteResponse{Term: p.raft.GetCurrentTerm(), VoteGranted: false}, err
+				return nil, protocol.VoteResponse{Term: p.raft.currentTerm, VoteGranted: false}, err
 			}
-			return nil, protocol.VoteResponse{Term: p.raft.GetCurrentTerm(), VoteGranted: true}, nil
+			return nil, protocol.VoteResponse{Term: p.raft.currentTerm, VoteGranted: true}, nil
 		}
 	}
 
 	return nil, protocol.VoteResponse{
-		Term:        p.raft.GetCurrentTerm(),
+		Term:        p.raft.currentTerm,
 		VoteGranted: false,
 	}, nil
 }
 
-func (p *PreCandidate) HandlePreVote(request protocol.PreVoteRequest) (*raft.ChangeStateEvent, protocol.PreVoteResponse, error) {
-	isGreaterTerm := request.HypotheticalTerm >= p.raft.GetCurrentTerm()
+func (p *PreCandidate) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
+	isGreaterTerm := request.HypotheticalTerm >= p.raft.currentTerm
 
-	latestLogEntry := p.raft.GetLatestLogEntry()
+	latestLogEntry := p.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||
 		(latestLogEntry.Term == request.LastLogTerm && latestLogEntry.Index <= request.LastLogIndex)
 
 	return nil, protocol.PreVoteResponse{
-		Term:    p.raft.GetCurrentTerm(),
+		Term:    p.raft.currentTerm,
 		Granted: isGreaterTerm && isLogUpToDate,
 	}, nil
 }
@@ -200,14 +200,14 @@ func (p *PreCandidate) HandleClientAppendEntry(request protocol.ClientAppendEntr
 	return protocol.ClientAppendEntryResponse{}, nil
 }
 
-func (p *PreCandidate) getHypotheticalTerm() common.Term {
-	return p.raft.GetCurrentTerm() + 1
+func (p *PreCandidate) getHypotheticalTerm() types.Term {
+	return p.raft.currentTerm + 1
 }
 
 func (p *PreCandidate) Stop() {
-	p.raft.Logger().Info("send stop signal to pre-candidate")
+	p.raft.log().Info("send stop signal to pre-candidate")
 	close(p.stopSignal)
 	<-p.done
-	p.raft.Logger().Info("pre-candidate stopped successfully")
+	p.raft.log().Info("pre-candidate stopped successfully")
 	p.isRunning = false
 }

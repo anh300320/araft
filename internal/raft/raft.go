@@ -6,24 +6,37 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/anh300320/araft/internal/raft/common"
-	"github.com/anh300320/araft/internal/raft/persistent"
 	"github.com/anh300320/araft/internal/raft/protocol"
-	"github.com/anh300320/araft/internal/raft/settings"
+	"github.com/anh300320/araft/internal/raft/storage"
 	"github.com/anh300320/araft/internal/raft/transport"
+	"github.com/anh300320/araft/internal/raft/types"
 	"go.uber.org/zap"
 )
 
-type Raft struct {
-	serverID common.ServerID
+// Config is what a Raft node needs to start. The caller builds the transport
+// and the stores, so this package doesn't depend on config files or file paths.
+type Config struct {
+	ServerID              types.ServerID
+	ElectionTimeoutBaseMs int
 
-	currentTerm common.Term
-	votedFor    common.ServerID
-	logs        []common.LogEntry
+	Transport transport.Transport
+	Peers     []Peer
+
+	StateStore storage.StateStore
+	// LogStore is optional for now: cmd/server doesn't create one yet.
+	LogStore storage.LogStore
+}
+
+type Raft struct {
+	serverID types.ServerID
+
+	currentTerm types.Term
+	votedFor    types.ServerID
+	logs        []types.LogEntry
 
 	// Volatile states
-	commitIndex common.LogIndex
-	lastApplied common.LogIndex
+	commitIndex types.LogIndex
+	lastApplied types.LogIndex
 
 	state  State
 	logger *zap.Logger
@@ -34,68 +47,52 @@ type Raft struct {
 	//nextIndex  []LogIndex
 	//matchIndex []LogIndex
 
-	persistent         persistent.NodeStatePersistent
-	logEntryPersistent persistent.LogEntryPersistent
+	stateStore storage.StateStore
+	logStore   storage.LogStore
 
 	baseElectionTimoutMs int
 }
 
-func NewRaftNode(logger *zap.Logger, config settings.Config) *Raft {
-	nodeTransport := transport.NewHttpTransport(logger, config.Hostname, config.Port)
-	nodePersistent := persistent.NewSimpleFilePersistent(logger, config.GetDataPath())
-	nodeState, err := nodePersistent.GetState()
+// NewRaftNode loads the saved term and vote from cfg.StateStore and returns a
+// node that starts as a Follower when Run is called.
+func NewRaftNode(logger *zap.Logger, cfg Config) (*Raft, error) {
+	nodeState, err := cfg.StateStore.GetState()
 	if err != nil {
-		logger.Error(
-			"failed to load node state",
-			zap.Int("node_id", config.NodeID),
-			zap.Error(err),
-		)
-		panic(err)
+		return nil, fmt.Errorf("failed to load node state: %w", err)
 	}
-	return &Raft{
-		serverID:    common.ServerID(config.NodeID),
+	r := &Raft{
+		serverID:    cfg.ServerID,
 		currentTerm: nodeState.Term,
 		votedFor:    nodeState.VotedFor,
-		logs:        []common.LogEntry{},
+		logs:        []types.LogEntry{},
 		commitIndex: 0,
 		lastApplied: 0,
-		state:       nil,
 		logger: logger.With(
-			zap.Int("node_id", config.NodeID),
+			zap.Int32("node_id", cfg.ServerID),
 		),
-		transport:            nodeTransport,
-		peers:                buildPeers(logger, config),
-		persistent:           nodePersistent,
-		baseElectionTimoutMs: config.ElectionTimeoutBaseMs,
+		transport:            cfg.Transport,
+		peers:                cfg.Peers,
+		stateStore:           cfg.StateStore,
+		logStore:             cfg.LogStore,
+		baseElectionTimoutMs: cfg.ElectionTimeoutBaseMs,
 	}
+	r.updateState(newFollower(r))
+	return r, nil
 }
 
-func (r *Raft) RandomElectionTimeout() time.Duration {
+func (r *Raft) randomElectionTimeout() time.Duration {
 	return time.Duration(r.baseElectionTimoutMs+rand.Intn(500)) * time.Millisecond
 }
 
-func buildPeers(logger *zap.Logger, config settings.Config) []Peer {
-	peers := make([]Peer, 0, len(config.Peers))
-	for _, peerConfig := range config.Peers {
-		if peerConfig.ServerID == config.NodeID {
-			continue
-		}
-		peers = append(peers, Peer{
-			serverID: common.ServerID(peerConfig.ServerID),
-			transport: transport.NewHttpTransport(
-				logger, // TODO: use a different logger here
-				peerConfig.Hostname,
-				peerConfig.Port,
-			),
-		})
-	}
-	return peers
+// majority returns how many votes are needed out of the whole cluster (peers + self).
+func (r *Raft) majority() int {
+	return (len(r.peers)+1)/2 + 1
 }
 
 func (r *Raft) Run() {
 	eventChan, err := r.transport.StartListening()
 	if err != nil {
-		r.Logger().Fatal("failed to start listening to messages")
+		r.log().Fatal("failed to start listening to messages")
 		panic(err) // TODO check?
 	}
 	defer close(eventChan)
@@ -107,46 +104,22 @@ func (r *Raft) Run() {
 	for {
 		select {
 		case nextState := <-r.state.GetTransition():
-			r.HandleChangeState(nextState)
+			r.handleChangeState(nextState)
 		case event, ok := <-eventChan:
 			if !ok {
 				panic("the event channel has been closed unexpectedly")
 			}
 			err := r.handleMessage(event)
 			if err != nil {
-				r.Logger().Error("failed to handle event", zap.Error(err))
+				r.log().Error("failed to handle event", zap.Error(err))
 			}
 		}
 	}
 }
 
-func (r *Raft) GetServerID() common.ServerID {
-	return r.serverID
-}
-
-func (r *Raft) GetCurrentTerm() common.Term {
-	return r.currentTerm
-}
-
-func (r *Raft) GetPeers() []Peer {
-	return r.peers
-}
-
-func (r *Raft) GetCommitIndex() common.LogIndex {
-	return r.commitIndex
-}
-
-func (r *Raft) GetTransport() transport.Transport {
-	return r.transport
-}
-
-func (r *Raft) GetLogEntry(logIndex common.LogIndex) common.LogEntry {
-	return r.logs[logIndex]
-}
-
-func (r *Raft) GetLatestLogEntry() common.LogEntry {
+func (r *Raft) latestLogEntry() types.LogEntry {
 	if len(r.logs) == 0 {
-		return common.LogEntry{ // TODO: ?
+		return types.LogEntry{ // TODO: ?
 			Index: 0,
 			Term:  0,
 		}
@@ -154,21 +127,21 @@ func (r *Raft) GetLatestLogEntry() common.LogEntry {
 	return r.logs[len(r.logs)-1]
 }
 
-func (r *Raft) SetVotedFor(candidateID common.ServerID) error {
-	if !r.IsAbleToVoteFor(candidateID) {
+func (r *Raft) setVotedFor(candidateID types.ServerID) error {
+	if !r.canVoteFor(candidateID) {
 		return fmt.Errorf("failed to assign vote, already voted for %d", r.votedFor)
 	}
 	r.votedFor = candidateID
 	return r.flushState()
 }
 
-func (r *Raft) IsAbleToVoteFor(candidateID common.ServerID) bool {
+func (r *Raft) canVoteFor(candidateID types.ServerID) bool {
 	return r.votedFor == 0 || r.votedFor == candidateID
 }
 
-func (r *Raft) UpdateState(nextState State) error {
+func (r *Raft) updateState(nextState State) error {
 	t := reflect.TypeOf(nextState).Elem()
-	r.Logger().Info("updating states to", zap.String("next_state:", t.Name()))
+	r.log().Info("updating states to", zap.String("next_state:", t.Name()))
 	if r.state != nil {
 		r.state.Stop()
 	}
@@ -176,7 +149,7 @@ func (r *Raft) UpdateState(nextState State) error {
 	return nil
 }
 
-func (r *Raft) HandleChangeState(c *ChangeStateEvent) error {
+func (r *Raft) handleChangeState(c *ChangeStateEvent) error {
 	if r.currentTerm > c.Term {
 		return fmt.Errorf(
 			"failed to assign new term, the new term should be greater than or equal to the current term. currentTerm: %d, newTerm: %d",
@@ -184,13 +157,13 @@ func (r *Raft) HandleChangeState(c *ChangeStateEvent) error {
 		)
 	}
 
-	err := r.UpdateState(c.NextState)
+	err := r.updateState(c.NextState)
 	if err != nil {
 		return err
 	}
 
 	if r.currentTerm == c.Term {
-		if r.IsAbleToVoteFor(r.votedFor) {
+		if r.canVoteFor(r.votedFor) {
 			c.VotedFor = r.votedFor
 		}
 	}
@@ -205,20 +178,20 @@ func (r *Raft) HandleChangeState(c *ChangeStateEvent) error {
 }
 
 func (r *Raft) flushState() error {
-	persistentState := persistent.NodeState{
+	persistentState := storage.NodeState{
 		Term:     r.currentTerm,
 		VotedFor: r.votedFor,
 	}
-	return r.persistent.UpdateState(persistentState)
+	return r.stateStore.UpdateState(persistentState)
 }
 
-func (r *Raft) AppendLogEntry(logData common.LogData) (common.LogEntry, error) {
-	logEntry := common.LogEntry{
+func (r *Raft) appendLogEntry(logData types.LogData) (types.LogEntry, error) {
+	logEntry := types.LogEntry{
 		Index: r.lastApplied,
 		Term:  r.currentTerm,
 		Data:  logData,
 	}
-	return r.logEntryPersistent.AppendEntry(logEntry)
+	return r.logStore.AppendEntry(logEntry)
 }
 
 func (r *Raft) handleMessage(msg protocol.EventMessage) error {
@@ -227,11 +200,11 @@ func (r *Raft) handleMessage(msg protocol.EventMessage) error {
 		appendEntriesRequest := msg.Body.(protocol.AppendEntriesRequest)
 		nextState, resp, err := r.state.HandleAppendEntries(appendEntriesRequest)
 		for nextState != nil {
-			r.HandleChangeState(nextState)
+			r.handleChangeState(nextState)
 			nextState, resp, err = r.state.HandleAppendEntries(appendEntriesRequest)
 		}
 		if err != nil {
-			r.Logger().Error("failed to handle heartbeat message")
+			r.log().Error("failed to handle heartbeat message")
 			return err
 		}
 		msg.ResponseChan <- resp
@@ -240,11 +213,11 @@ func (r *Raft) handleMessage(msg protocol.EventMessage) error {
 		prevVoteRequest := msg.Body.(protocol.PreVoteRequest)
 		nextState, resp, err := r.state.HandlePreVote(prevVoteRequest)
 		for nextState != nil {
-			r.HandleChangeState(nextState)
+			r.handleChangeState(nextState)
 			nextState, resp, err = r.state.HandlePreVote(prevVoteRequest)
 		}
 		if err != nil {
-			r.Logger().Error("failed tp handle prevote message")
+			r.log().Error("failed tp handle prevote message")
 			return err
 		}
 		msg.ResponseChan <- resp
@@ -253,11 +226,11 @@ func (r *Raft) handleMessage(msg protocol.EventMessage) error {
 		voteRequest := msg.Body.(protocol.VoteRequest)
 		nextState, resp, err := r.state.HandleVote(voteRequest)
 		for nextState != nil {
-			r.HandleChangeState(nextState)
+			r.handleChangeState(nextState)
 			nextState, resp, err = r.state.HandleVote(voteRequest)
 		}
 		if err != nil {
-			r.Logger().Error("failed to handle vote message")
+			r.log().Error("failed to handle vote message")
 			return err
 		}
 		msg.ResponseChan <- resp
@@ -266,7 +239,7 @@ func (r *Raft) handleMessage(msg protocol.EventMessage) error {
 		req := msg.Body.(protocol.ClientAppendEntryRequest)
 		resp, err := r.state.HandleClientAppendEntry(req)
 		if err != nil {
-			r.Logger().Error("failed to handle client append entry") // TODO add err Info
+			r.log().Error("failed to handle client append entry") // TODO add err Info
 			return err
 		}
 		msg.ResponseChan <- resp
@@ -274,25 +247,21 @@ func (r *Raft) handleMessage(msg protocol.EventMessage) error {
 	return nil
 }
 
-func (r *Raft) GetLogEntriesStartAt(logIndex common.LogIndex, limit int) ([]common.LogEntry, error) {
-	return r.logEntryPersistent.GetLogEntriesStartAt(logIndex, limit)
+func (r *Raft) logEntriesStartAt(logIndex types.LogIndex, limit int) ([]types.LogEntry, error) {
+	return r.logStore.GetLogEntriesStartAt(logIndex, limit)
 }
 
-func (r *Raft) Logger() *zap.Logger {
+func (r *Raft) log() *zap.Logger {
 	return r.logger.With(
 		zap.Int("current_term", int(r.currentTerm)),
 	)
 }
 
 type Peer struct {
-	serverID  common.ServerID
+	serverID  types.ServerID
 	transport transport.Transport
 }
 
-func (p *Peer) GetServerID() common.ServerID {
-	return p.serverID
-}
-
-func (p *Peer) GetTransport() transport.Transport {
-	return p.transport
+func NewPeer(serverID types.ServerID, t transport.Transport) Peer {
+	return Peer{serverID: serverID, transport: t}
 }

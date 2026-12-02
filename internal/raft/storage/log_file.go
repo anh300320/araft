@@ -1,4 +1,4 @@
-package persistent
+package storage
 
 import (
 	"fmt"
@@ -7,42 +7,36 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/anh300320/araft/internal/raft/common"
+	"github.com/anh300320/araft/internal/raft/types"
 )
 
-type LogEntryPersistent interface {
-	AppendEntry(logEntry common.LogEntry) (common.LogEntry, error)
-	GetLogEntriesStartAt(logIndex common.LogIndex, limit int) ([]common.LogEntry, error)
-	GetLogEntriesFromTermBeginning(term common.Term, limit int) ([]common.LogEntry, error)
-}
-
-type LogEntryFileStorage struct {
+type LogFile struct {
 	DataFilePath string
 }
 
-func (l *LogEntryFileStorage) AppendEntry(logEntry common.LogEntry) (common.LogEntry, error) {
-	fileExists, err := common.FileExists(l.DataFilePath)
+func (l *LogFile) AppendEntry(logEntry types.LogEntry) (types.LogEntry, error) {
+	fileExists, err := fileExists(l.DataFilePath)
 	if err != nil {
-		return common.LogEntry{}, fmt.Errorf("failed to check if data file exists %w", err)
+		return types.LogEntry{}, fmt.Errorf("failed to check if data file exists %w", err)
 	}
 
 	f, err := os.OpenFile(l.DataFilePath, os.O_RDWR|os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
-		return common.LogEntry{}, err
+		return types.LogEntry{}, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return common.LogEntry{}, err
+		return types.LogEntry{}, err
 	}
 
 	isEmpty := info.Size() == 0
-	lastEntry := common.LogEntry{}
+	lastEntry := types.LogEntry{}
 	if fileExists && !isEmpty {
 		lastEntry, err = l.getLastEntry(f)
 		if err != nil {
-			return common.LogEntry{}, fmt.Errorf("failed to load last entry %w", err)
+			return types.LogEntry{}, fmt.Errorf("failed to load last entry %w", err)
 		}
 	}
 
@@ -51,36 +45,36 @@ func (l *LogEntryFileStorage) AppendEntry(logEntry common.LogEntry) (common.LogE
 	return logEntry, err
 }
 
-func (l *LogEntryFileStorage) getLastEntry(f *os.File) (common.LogEntry, error) {
+func (l *LogFile) getLastEntry(f *os.File) (types.LogEntry, error) {
 	lastLine, err := l.loadLastDataLine(f)
 	if err != nil {
-		return common.LogEntry{}, err
+		return types.LogEntry{}, err
 	}
 	return l.parseLine(lastLine)
 }
 
-func (l *LogEntryFileStorage) parseLine(line string) (common.LogEntry, error) {
+func (l *LogFile) parseLine(line string) (types.LogEntry, error) {
 	cells := strings.Split(line, "|")
 	if len(cells) != 3 {
-		return common.LogEntry{}, fmt.Errorf("corrupted data, line: %s, cells = %s", line, cells)
+		return types.LogEntry{}, fmt.Errorf("corrupted data, line: %s, cells = %s", line, cells)
 	}
 	index, err := strconv.Atoi(cells[0])
 	if err != nil {
-		return common.LogEntry{}, fmt.Errorf("corrupted data, line: %s, err %w", line, err)
+		return types.LogEntry{}, fmt.Errorf("corrupted data, line: %s, err %w", line, err)
 	}
 	term, err := strconv.Atoi(cells[1])
 	if err != nil {
-		return common.LogEntry{}, fmt.Errorf("corrupted data, line: %s, err %w", line, err)
+		return types.LogEntry{}, fmt.Errorf("corrupted data, line: %s, err %w", line, err)
 	}
 	data := cells[2]
-	return common.LogEntry{
-		Index: common.LogIndex(index),
-		Term:  common.Term(term),
+	return types.LogEntry{
+		Index: types.LogIndex(index),
+		Term:  types.Term(term),
 		Data:  data,
 	}, nil
 }
 
-func (l *LogEntryFileStorage) writeLogEntry(f *os.File, logEntry common.LogEntry) error {
+func (l *LogFile) writeLogEntry(f *os.File, logEntry types.LogEntry) error {
 	_, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return fmt.Errorf("failed to go to the EOF to append %w", err)
@@ -94,7 +88,7 @@ func (l *LogEntryFileStorage) writeLogEntry(f *os.File, logEntry common.LogEntry
 	return nil
 }
 
-func (l *LogEntryFileStorage) loadLastDataLine(f *os.File) (string, error) {
+func (l *LogFile) loadLastDataLine(f *os.File) (string, error) {
 	loadedLastLine := false
 	bufferSize := 4 * 1024 // read a chunk of 4KB at a time
 	buffer := make([]byte, bufferSize)
@@ -143,7 +137,7 @@ func (l *LogEntryFileStorage) loadLastDataLine(f *os.File) (string, error) {
 	return strings.TrimSpace(lastLine), nil
 }
 
-func (l *LogEntryFileStorage) searchFromRightSide(s []rune, ch string, occurence int) int {
+func (l *LogFile) searchFromRightSide(s []rune, ch string, occurence int) int {
 	cnt := 0
 	for i := len(s) - 1; i >= 0; i-- {
 		if string(s[i]) == ch {
@@ -156,12 +150,12 @@ func (l *LogEntryFileStorage) searchFromRightSide(s []rune, ch string, occurence
 	return -1
 }
 
-func (l *LogEntryFileStorage) GetLogEntriesStartAt(logIndex common.LogIndex, limit int) ([]common.LogEntry, error) {
-	result := make([]common.LogEntry, 0)
+func (l *LogFile) GetLogEntriesStartAt(logIndex types.LogIndex, limit int) ([]types.LogEntry, error) {
+	result := make([]types.LogEntry, 0)
 	return result, nil
 }
 
-func (l *LogEntryFileStorage) GetLogEntriesFromTermBeginning(term common.Term, limit int) ([]common.LogEntry, error) {
-	result := make([]common.LogEntry, 0)
+func (l *LogFile) GetLogEntriesFromTermBeginning(term types.Term, limit int) ([]types.LogEntry, error) {
+	result := make([]types.LogEntry, 0)
 	return result, nil
 }

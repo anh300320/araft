@@ -1,31 +1,29 @@
-package states
+package raft
 
 import (
 	"sync"
 	"time"
 
-	"github.com/anh300320/araft/internal/raft"
-	"github.com/anh300320/araft/internal/raft/common"
 	"github.com/anh300320/araft/internal/raft/protocol"
 	"go.uber.org/zap"
 )
 
 type Candidate struct {
-	raft      *raft.Raft
+	raft      *Raft
 	isRunning bool
 
 	electionTimer *time.Timer
 
-	transition chan *raft.ChangeStateEvent
+	transition chan *ChangeStateEvent
 	stopSignal chan struct{}
 	done       chan struct{}
 }
 
-func NewCandidate(r *raft.Raft) *Candidate {
+func newCandidate(r *Raft) *Candidate {
 	return &Candidate{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *raft.ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -39,21 +37,21 @@ func (c *Candidate) Run() {
 func (c *Candidate) run() {
 	defer close(c.done)
 	defer close(c.transition)
-	c.electionTimer = time.NewTimer(c.raft.RandomElectionTimeout())
+	c.electionTimer = time.NewTimer(c.raft.randomElectionTimeout())
 
 	responses := c.sendVoteRequests()
-	var nextState raft.State
-	nextTerm := c.raft.GetCurrentTerm()
+	var nextState State
+	nextTerm := c.raft.currentTerm
 	if c.promoteToMaster(responses) {
-		nextState = NewMaster(c.raft)
+		nextState = newMaster(c.raft)
 	} else {
-		nextState = NewCandidate(c.raft)
+		nextState = newCandidate(c.raft)
 		nextTerm += 1
 	}
-	c.transition <- &raft.ChangeStateEvent{
+	c.transition <- &ChangeStateEvent{
 		NextState: nextState,
 		Term:      nextTerm,
-		VotedFor:  c.raft.GetServerID(),
+		VotedFor:  c.raft.serverID,
 	}
 	<-c.stopSignal
 }
@@ -63,28 +61,28 @@ func (c *Candidate) IsRunning() bool {
 }
 
 func (c *Candidate) sendVoteRequests() chan protocol.VoteResponse {
-	lastLogEntry := c.raft.GetLatestLogEntry()
+	lastLogEntry := c.raft.latestLogEntry()
 	req := protocol.VoteRequest{
-		CandidateID:  c.raft.GetServerID(),
-		Term:         c.raft.GetCurrentTerm(),
+		CandidateID:  c.raft.serverID,
+		Term:         c.raft.currentTerm,
 		LastLogIndex: lastLogEntry.Index,
 		LastLogTerm:  lastLogEntry.Term,
 	}
 
-	c.raft.Logger().Info(
+	c.raft.log().Info(
 		"asking for vote",
 		zap.Int("Last_log_index", int(req.LastLogIndex)),
 		zap.Int("last_log_term", int(req.LastLogTerm)),
 	)
-	peers := c.raft.GetPeers()
+	peers := c.raft.peers
 	responses := make(chan protocol.VoteResponse, len(peers))
 	var wg sync.WaitGroup
 	for _, peer := range peers {
-		t := c.raft.GetTransport()
+		t := c.raft.transport
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := t.SendVote(peer.GetTransport(), req)
+			resp, err := t.SendVote(peer.transport, req)
 			if err != nil {
 				return
 			}
@@ -108,38 +106,38 @@ func (c *Candidate) promoteToMaster(responses chan protocol.VoteResponse) bool {
 		case resp, ok := <-responses:
 			receivedCount += 1
 			if receivedCount >= len(responses) && !ok {
-				c.raft.Logger().Info("responses channel for vote requests has been closed")
+				c.raft.log().Info("responses channel for vote requests has been closed")
 				return false
 			}
 			if resp.VoteGranted {
 				grantedCount += 1
-				majorityCnt := common.GetMajorityCount(len(c.raft.GetPeers()) + 1)
-				c.raft.Logger().Info("checking promote condition", zap.Int("granted_count", grantedCount), zap.Int("majority_count", majorityCnt))
+				majorityCnt := c.raft.majority()
+				c.raft.log().Info("checking promote condition", zap.Int("granted_count", grantedCount), zap.Int("majority_count", majorityCnt))
 				if grantedCount >= majorityCnt {
 					return true
 				}
 			}
 		case <-c.stopSignal:
-			c.raft.Logger().Info("the candidate has received stop signal")
+			c.raft.log().Info("the candidate has received stop signal")
 			return false
 		case <-c.electionTimer.C:
-			c.raft.Logger().Info("candidate election timer timeout")
+			c.raft.log().Info("candidate election timer timeout")
 			return false
 		}
 	}
 }
 
-func (c *Candidate) HandleAppendEntries(request protocol.AppendEntriesRequest) (*raft.ChangeStateEvent, protocol.AppendEntriesResponse, error) {
-	lastLogEntry := c.raft.GetLatestLogEntry()
+func (c *Candidate) HandleAppendEntries(request protocol.AppendEntriesRequest) (*ChangeStateEvent, protocol.AppendEntriesResponse, error) {
+	lastLogEntry := c.raft.latestLogEntry()
 	response := protocol.AppendEntriesResponse{
-		Term:         c.raft.GetCurrentTerm(),
+		Term:         c.raft.currentTerm,
 		IsSucceeded:  false,
 		LastLogIndex: lastLogEntry.Index,
 		LastLogTerm:  lastLogEntry.Term,
 	}
-	if c.raft.GetCurrentTerm() <= request.Term {
-		nextState := NewFollower(c.raft)
-		return &raft.ChangeStateEvent{
+	if c.raft.currentTerm <= request.Term {
+		nextState := newFollower(c.raft)
+		return &ChangeStateEvent{
 			NextState: nextState,
 			Term:      request.Term,
 		}, response, nil
@@ -148,44 +146,44 @@ func (c *Candidate) HandleAppendEntries(request protocol.AppendEntriesRequest) (
 	return nil, response, nil
 }
 
-func (c *Candidate) HandleVote(request protocol.VoteRequest) (*raft.ChangeStateEvent, protocol.VoteResponse, error) {
-	if request.Term < c.raft.GetCurrentTerm() {
+func (c *Candidate) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, protocol.VoteResponse, error) {
+	if request.Term < c.raft.currentTerm {
 		return nil, protocol.VoteResponse{
-			Term:        c.raft.GetCurrentTerm(),
+			Term:        c.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
-	if request.Term == c.raft.GetCurrentTerm() {
+	if request.Term == c.raft.currentTerm {
 		return nil, protocol.VoteResponse{
-			Term:        c.raft.GetCurrentTerm(),
+			Term:        c.raft.currentTerm,
 			VoteGranted: false,
 		}, nil
 	}
 
-	if request.Term > c.raft.GetCurrentTerm() {
-		nextState := NewFollower(c.raft)
-		return &raft.ChangeStateEvent{
+	if request.Term > c.raft.currentTerm {
+		nextState := newFollower(c.raft)
+		return &ChangeStateEvent{
 			NextState: nextState,
 			Term:      request.Term,
 		}, protocol.VoteResponse{}, nil
 	}
 
 	return nil, protocol.VoteResponse{
-		Term:        c.raft.GetCurrentTerm(),
+		Term:        c.raft.currentTerm,
 		VoteGranted: false,
 	}, nil
 }
 
-func (c *Candidate) HandlePreVote(request protocol.PreVoteRequest) (*raft.ChangeStateEvent, protocol.PreVoteResponse, error) {
-	isNewTerm := c.raft.GetCurrentTerm() < request.HypotheticalTerm
+func (c *Candidate) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
+	isNewTerm := c.raft.currentTerm < request.HypotheticalTerm
 
-	latestLogEntry := c.raft.GetLatestLogEntry()
+	latestLogEntry := c.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||
 		(latestLogEntry.Term == request.LastLogTerm && latestLogEntry.Index <= request.LastLogIndex)
 
 	return nil, protocol.PreVoteResponse{
-		Term:    c.raft.GetCurrentTerm(),
+		Term:    c.raft.currentTerm,
 		Granted: isNewTerm && isLogUpToDate,
 	}, nil
 }
@@ -194,7 +192,7 @@ func (c *Candidate) HandleClientAppendEntry(request protocol.ClientAppendEntryRe
 	return protocol.ClientAppendEntryResponse{}, nil
 }
 
-func (c *Candidate) GetTransition() chan *raft.ChangeStateEvent {
+func (c *Candidate) GetTransition() chan *ChangeStateEvent {
 	return c.transition
 }
 

@@ -1,27 +1,27 @@
-package persistent
+package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
-	"github.com/anh300320/araft/internal/raft/common"
 	"go.uber.org/zap"
 )
 
-type SimpleFilePersistent struct {
+type StateFile struct {
 	Path   string
 	logger *zap.Logger
 }
 
-func NewSimpleFilePersistent(logger *zap.Logger, dataPath string) *SimpleFilePersistent {
-	return &SimpleFilePersistent{
+func NewStateFile(logger *zap.Logger, dataPath string) *StateFile {
+	return &StateFile{
 		Path:   dataPath,
 		logger: logger,
 	}
 }
 
-func (s *SimpleFilePersistent) UpdateState(state NodeState) error {
+func (s *StateFile) UpdateState(state NodeState) error {
 	tempFileName := filepath.Base(s.Path) + ".*"
 	err := os.MkdirAll(filepath.Dir(s.Path), 0755)
 	if err != nil {
@@ -50,8 +50,8 @@ func (s *SimpleFilePersistent) UpdateState(state NodeState) error {
 	return err
 }
 
-func (s *SimpleFilePersistent) GetState() (*NodeState, error) {
-	fileExists, err := common.FileExists(s.Path)
+func (s *StateFile) GetState() (*NodeState, error) {
+	fileExists, err := fileExists(s.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -74,4 +74,15 @@ func (s *SimpleFilePersistent) GetState() (*NodeState, error) {
 		return nil, err
 	}
 	return &currState, err
+}
+
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
 }

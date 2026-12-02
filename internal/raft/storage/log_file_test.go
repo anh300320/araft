@@ -1,4 +1,4 @@
-package persistent
+package storage
 
 import (
 	"os"
@@ -6,15 +6,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/anh300320/araft/internal/raft/common"
+	"github.com/anh300320/araft/internal/raft/types"
 )
 
 func TestAppendEntry_EmptyFile(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "log.output")
 
-	storage := LogEntryFileStorage{DataFilePath: file}
-	entry := common.LogEntry{
+	storage := LogFile{DataFilePath: file}
+	entry := types.LogEntry{
 		Index: 99,
 		Term:  1,
 		Data:  "hello",
@@ -50,8 +50,8 @@ func TestAppendEntry_NonEmptyFile(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	storage := LogEntryFileStorage{DataFilePath: file}
-	entry := common.LogEntry{
+	storage := LogFile{DataFilePath: file}
+	entry := types.LogEntry{
 		Term: 3,
 		Data: "next",
 	}
@@ -82,9 +82,9 @@ func TestAppendEntry_NonEmptyFile(t *testing.T) {
 func TestAppendEntry_MultipleEntries(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "log.output")
-	storage := LogEntryFileStorage{DataFilePath: file}
+	storage := LogFile{DataFilePath: file}
 
-	entries := []common.LogEntry{
+	entries := []types.LogEntry{
 		{Term: 1, Data: "first"},
 		{Term: 1, Data: "second"},
 		{Term: 2, Data: "third"},
@@ -95,7 +95,7 @@ func TestAppendEntry_MultipleEntries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AppendEntry(%d) error = %v", i, err)
 		}
-		wantIndex := common.LogIndex(i + 1)
+		wantIndex := types.LogIndex(i + 1)
 		if written.Index != wantIndex {
 			t.Fatalf("AppendEntry(%d) index = %d, want %d", i, written.Index, wantIndex)
 		}
@@ -128,8 +128,8 @@ func TestAppendEntry_ExistingEmptyFile(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	storage := LogEntryFileStorage{DataFilePath: file}
-	written, err := storage.AppendEntry(common.LogEntry{Term: 1, Data: "seed"})
+	storage := LogFile{DataFilePath: file}
+	written, err := storage.AppendEntry(types.LogEntry{Term: 1, Data: "seed"})
 	if err != nil {
 		t.Fatalf("AppendEntry() error = %v", err)
 	}
@@ -165,8 +165,8 @@ func TestAppendEntry_CorruptedLastLine(t *testing.T) {
 				t.Fatalf("WriteFile() error = %v", err)
 			}
 
-			storage := LogEntryFileStorage{DataFilePath: file}
-			_, err := storage.AppendEntry(common.LogEntry{Term: 1, Data: "new"})
+			storage := LogFile{DataFilePath: file}
+			_, err := storage.AppendEntry(types.LogEntry{Term: 1, Data: "new"})
 			if err == nil {
 				t.Fatal("AppendEntry() error = nil, want error")
 			}
@@ -178,18 +178,18 @@ func TestAppendEntry_CorruptedLastLine(t *testing.T) {
 }
 
 func TestParseLine(t *testing.T) {
-	storage := LogEntryFileStorage{}
+	storage := LogFile{}
 
 	tests := []struct {
 		name    string
 		line    string
-		want    common.LogEntry
+		want    types.LogEntry
 		wantErr bool
 	}{
 		{
 			name: "valid line",
 			line: "5|3|payload",
-			want: common.LogEntry{Index: 5, Term: 3, Data: "payload"},
+			want: types.LogEntry{Index: 5, Term: 3, Data: "payload"},
 		},
 		{
 			name:    "too few fields",
