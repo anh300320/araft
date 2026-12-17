@@ -23,8 +23,8 @@ func newFollower(r *Raft) *Follower {
 	return &Follower{
 		raft:            r,
 		isRunning:       false,
-		transition:      make(chan *ChangeStateEvent),
-		timerResetEvent: make(chan struct{}),
+		transition:      make(chan *ChangeStateEvent, 1),
+		timerResetEvent: make(chan struct{}, 1),
 		stopSignal:      make(chan struct{}),
 		done:            make(chan struct{}),
 	}
@@ -73,14 +73,21 @@ func (f *Follower) monitorHeartBeat() {
 
 func (f *Follower) startElection() {
 	nextState := newPreCandidate(f.raft)
-	f.transition <- &ChangeStateEvent{
+	changeStateEvent := &ChangeStateEvent{
 		NextState: nextState,
 		Term:      f.raft.currentTerm,
+	}
+	select {
+	case f.transition <- changeStateEvent:
+	default:
 	}
 }
 
 func (f *Follower) HandleAppendEntries(request protocol.AppendEntriesRequest) (*ChangeStateEvent, protocol.AppendEntriesResponse, error) {
-	f.timerResetEvent <- struct{}{}
+	select {
+	case f.timerResetEvent <- struct{}{}:
+	default:
+	}
 	lastLogEntry := f.raft.latestLogEntry()
 	response := protocol.AppendEntriesResponse{
 		IsSucceeded:  false,
@@ -143,7 +150,11 @@ func (f *Follower) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, 
 				VoteGranted: false,
 			}, err
 		}
-		f.timerResetEvent <- struct{}{}
+
+		select {
+		case f.timerResetEvent <- struct{}{}:
+		default:
+		}
 
 		f.raft.log().Info("grant vote for candidate", zap.Int("candidate_id", int(request.CandidateID)), zap.Error(err))
 		return nil, protocol.VoteResponse{

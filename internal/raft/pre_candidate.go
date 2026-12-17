@@ -48,14 +48,17 @@ func (p *PreCandidate) run() {
 	} else {
 		nextState = newFollower(p.raft)
 	}
-	p.transition <- &ChangeStateEvent{
+	changeStateEvent := &ChangeStateEvent{
 		NextState: nextState,
 		Term:      nextTerm,
 		VotedFor:  p.raft.serverID,
 	}
-	p.raft.log().Info("reached here")
-	<-p.stopSignal
-	p.raft.log().Info("pre-candidate stopped...")
+	select {
+	case p.transition <- changeStateEvent:
+	case <-p.stopSignal:
+		p.raft.log().Info("pre-candidate stopped...")
+		return
+	}
 }
 
 func (p *PreCandidate) IsRunning() bool {
