@@ -238,7 +238,6 @@ Still to do:
 
 ### General TODO
 
-- [ ] Fix deadlocks on state change: wrap every `transition <-` send in a `select` with `stopSignal`, and don't send on `timerResetEvent` from the event loop when the follower goroutine may be blocked.
 - [ ] Step down immediately when a vote or pre-vote reply carries a higher term (Candidate and Pre-Candidate currently ignore `resp.Term`).
 - [ ] Fix `promoteToCandidate` ending the pre-vote round early: count replies against the number of peers, not `len(responses)`.
 - [ ] Fix data races: protect `Master.followers` (read by broadcast goroutines, written by the event loop) and the `isRunning` flags. Use `go test -race` / `go run -race`.

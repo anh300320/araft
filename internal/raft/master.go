@@ -39,7 +39,7 @@ func newMaster(r *Raft) *Master {
 	return &Master{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent, 1),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 		followers:  followers,
@@ -109,14 +109,18 @@ func (m *Master) maintainHeartBeat() {
 	m.heartBeatTimer = time.NewTimer(0) // Set to 0 so the heart beat will be fired immediately
 	defer m.heartBeatTimer.Stop()
 
-	broadcastResultChan := make(chan broadcastResult)
+	var broadcastResultChan chan broadcastResult
 
 	for {
 		select {
 		case <-m.heartBeatTimer.C:
 			m.heartBeatTimer.Reset(heartBeatInterval)
 			broadcastResultChan = m.broadcastHeartBeat()
-		case r := <-broadcastResultChan:
+		case r, ok := <-broadcastResultChan:
+			if !ok {
+				broadcastResultChan = nil // A nil channel never select
+				continue
+			}
 			if r.err != nil {
 				continue
 			}
@@ -130,9 +134,13 @@ func (m *Master) maintainHeartBeat() {
 func (m *Master) handleHeartBeatResponse(response protocol.AppendEntriesResponse) {
 	if response.Term > m.raft.currentTerm {
 		nextState := newFollower(m.raft)
-		m.transition <- &ChangeStateEvent{
+		changeStateEvent := &ChangeStateEvent{
 			NextState: nextState,
 			Term:      response.Term,
+		}
+		select {
+		case m.transition <- changeStateEvent:
+		default:
 		}
 	}
 }

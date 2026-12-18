@@ -48,12 +48,16 @@ func (c *Candidate) run() {
 		nextState = newCandidate(c.raft)
 		nextTerm += 1
 	}
-	c.transition <- &ChangeStateEvent{
+	changeStateEvent := &ChangeStateEvent{
 		NextState: nextState,
 		Term:      nextTerm,
 		VotedFor:  c.raft.serverID,
 	}
-	<-c.stopSignal
+	select {
+	case c.transition <- changeStateEvent:
+	case <-c.stopSignal:
+		return
+	}
 }
 
 func (c *Candidate) IsRunning() bool {
