@@ -42,6 +42,11 @@ func (s *StateFile) UpdateState(state NodeState) error {
 		return err
 	}
 
+	if err = tempFile.Sync(); err != nil {
+		s.logger.Error("failed to sync the temp file")
+		return err
+	}
+
 	err = os.Rename(tempFile.Name(), s.Path)
 	if err != nil {
 		s.logger.Error("failed to write new persistent state")

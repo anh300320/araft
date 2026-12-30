@@ -17,8 +17,8 @@ Each node is one process. Nodes talk to each other over plain HTTP + JSON and sa
 | Pre-Vote phase (§9.6 of the Raft thesis) to avoid term inflation | ✅ Implemented |
 | RequestVote with the "log is at least as up-to-date" check | ✅ Implemented |
 | Heartbeats (empty AppendEntries) from the Master every `timeout / 3` | ✅ Implemented |
-| Step down when a higher term is seen (in RPCs or heartbeat replies) | ✅ Implemented |
-| Saving `currentTerm` / `votedFor` (atomic write via temp file + rename) | ✅ Implemented |
+| Step down when a higher term is seen (in RPCs, or in vote, pre-vote and heartbeat replies) | ✅ Implemented |
+| Saving `currentTerm` / `votedFor` (atomic write via temp file + sync + rename) | ✅ Implemented |
 | File-based log storage (`index\|term\|data` per line, append only) | 🚧 Implemented and tested, but not connected to the node |
 | Client write endpoint (`POST /user_entries`) on the Master | 🚧 Partial |
 | Log replication: Master-side follower sync (`syncLogWithFollower`) | 🚧 Partial |
@@ -69,7 +69,7 @@ Each node runs a single event loop in `Raft.Run()` (`internal/raft/raft.go`). It
 
 An RPC handler can also return a `ChangeStateEvent`, for example when it sees a higher term. The loop then makes the transition and **replays the same request against the new state**. That way the reply always comes from the correct role.
 
-`handleChangeState` stops the old state (`Stop()` signals it and waits for it to finish), updates `currentTerm` / `votedFor`, starts the new state, and saves the node state to disk.
+`handleChangeState` stops the old state (`Stop()` signals it and waits for it to finish), updates `currentTerm` / `votedFor`, saves the node state to disk, and only then starts the new state. This way a node never asks for votes in a term it hasn't saved. If the save fails, the node exits.
 
 ### State transitions
 
@@ -80,7 +80,7 @@ An RPC handler can also return a `ChangeStateEvent`, for example when it sees a 
    └──────────┘ ◀───────────────── └───────────────┘
       ▲   ▲        pre-vote lost          │ pre-vote majority
       │   │                               ▼ (term + 1)
-      │   │  higher term /         ┌───────────┐ ── timeout / lost ──┐
+      │   │  higher term /         ┌───────────┐ ───── timeout ──────┐
       │   └──── AppendEntries ──── │ Candidate │ ◀───── (term + 1) ──┘
       │                            └───────────┘
       │                                   │ vote majority
@@ -91,8 +91,8 @@ An RPC handler can also return a `ChangeStateEvent`, for example when it sees a 
 ```
 
 - **Follower**: starts a randomized election timer (`election_timeout_base_ms + rand(0..500ms)`). The timer is reset whenever an AppendEntries arrives or the node grants a vote. When it fires, the node becomes a Pre-Candidate.
-- **Pre-Candidate**: sends `PreVote` with `term + 1` but **does not** increase its own term. Peers grant the pre-vote if that term is newer than theirs and the candidate's log is at least as up to date as their own. With a majority, the node becomes a Candidate at `term + 1`. Otherwise it goes back to Follower.
-- **Candidate**: votes for itself and sends `RequestVote`. With a majority, it becomes Master. On timeout or failure, it starts another election at `term + 1`.
+- **Pre-Candidate**: sends `PreVote` with `term + 1` but **does not** increase its own term. Peers grant the pre-vote if that term is newer than theirs and the candidate's log is at least as up to date as their own. With a majority, the node becomes a Candidate at `term + 1`. Otherwise it goes back to Follower, adopting the higher term if a reply carried one.
+- **Candidate**: votes for itself and sends `RequestVote`. With a majority, it becomes Master. If a reply carries a higher term, it steps down to Follower. Otherwise it waits for its randomized election timeout, even if every peer has already replied, and then starts another election at `term + 1`.
 - **Master**: sends empty AppendEntries (heartbeats) to all peers every `electionTimeout / 3`. It steps down if a reply carries a higher term, and accepts client writes.
 
 ### RPC endpoints (HTTP, JSON bodies)
@@ -109,7 +109,7 @@ All message types are defined in `internal/raft/protocol/message.go`.
 
 ### Persistence
 
-- **Node state**: saved to the path from `data_path_template`, where `%d` is replaced by the node ID (e.g. `./data/node-1/state.json`). The file holds `{"term": 5, "voted_for": 1}` and is written atomically: first to a temp file, then renamed into place.
+- **Node state**: saved to the path from `data_path_template`, where `%d` is replaced by the node ID (e.g. `./data/node-1/state.json`). The file holds `{"term": 5, "voted_for": 1}` and is written atomically: first to a temp file, which is synced to disk and then renamed into place.
 - **Log entries**: `storage.LogFile` stores one entry per line as `index|term|data`, for example `1|5|hello`. New entries are appended, and the next index is found by reading the last line backwards from the end of the file. This storage is unit-tested but **not yet created by `cmd/server`** (`raft.Config.LogStore` is left empty), so a running node doesn't store any log entries.
 
 ---
@@ -238,11 +238,8 @@ Still to do:
 
 ### General TODO
 
-- [ ] Step down immediately when a vote or pre-vote reply carries a higher term (Candidate and Pre-Candidate currently ignore `resp.Term`).
-- [ ] Fix `promoteToCandidate` ending the pre-vote round early: count replies against the number of peers, not `len(responses)`.
-- [ ] Fix data races: protect `Master.followers` (read by broadcast goroutines, written by the event loop) and the `isRunning` flags. Use `go test -race` / `go run -race`.
-- [ ] Save term/vote before starting the new state in `handleChangeState`, handle its returned error, and `Sync()` the state and log files before replying.
-- [ ] `Master.HandlePreVote` should return its current term (it returns `Term: 0`).
+- [ ] Fix data races: protect `Master.followers` (read by broadcast goroutines, written by the event loop) and the `isRunning` flags, and stop RPC goroutines from calling `Raft.log()`, which reads `currentTerm` while the event loop may be changing it. Use `go test -race` / `go run -race`.
+- [ ] Handle the error returned by `handleChangeState` (its callers ignore it), `Sync()` the log file before replying, and sync the parent directory after renaming the state file.
 - [ ] Set `ServerID` in `PreVoteRequest`.
 - [ ] Move hard-coded timeouts into the config (HTTP client 30 s, client-write wait 500 ms, election jitter 500 ms), and derive the heartbeat interval from the base election timeout instead of a random one.
 - [ ] Add integration tests that start an in-process cluster (election, leader failover, network partition).
