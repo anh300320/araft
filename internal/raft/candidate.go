@@ -23,7 +23,7 @@ func newCandidate(r *Raft) *Candidate {
 	return &Candidate{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent, 1),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -40,23 +40,13 @@ func (c *Candidate) run() {
 	c.electionTimer = time.NewTimer(c.raft.randomElectionTimeout())
 
 	responses := c.sendVoteRequests()
-	var nextState State
-	nextTerm := c.raft.currentTerm
-	if c.promoteToMaster(responses) {
-		nextState = newMaster(c.raft)
-	} else {
-		nextState = newCandidate(c.raft)
-		nextTerm += 1
-	}
-	changeStateEvent := &ChangeStateEvent{
-		NextState: nextState,
-		Term:      nextTerm,
-		VotedFor:  c.raft.serverID,
-	}
-	select {
-	case c.transition <- changeStateEvent:
-	case <-c.stopSignal:
-		return
+
+	changeStateEvent := c.handleVoteResponse(responses)
+	if changeStateEvent != nil {
+		select {
+		case c.transition <- changeStateEvent:
+		default:
+		}
 	}
 }
 
@@ -102,31 +92,49 @@ func (c *Candidate) sendVoteRequests() chan protocol.VoteResponse {
 	return responses
 }
 
-func (c *Candidate) promoteToMaster(responses chan protocol.VoteResponse) bool {
+func (c *Candidate) handleVoteResponse(responses chan protocol.VoteResponse) *ChangeStateEvent {
 	grantedCount := 1
-	receivedCount := 0
 	for {
 		select {
 		case resp, ok := <-responses:
-			receivedCount += 1
-			if receivedCount >= len(responses) && !ok {
-				c.raft.log().Info("responses channel for vote requests has been closed")
-				return false
+			if !ok {
+				c.raft.log().Info("failed to get the majority of votes")
+				// Failed to get the majority of votes, so wait for the election timeout
+				// before starting a new election, assigning responses to be nil so the
+				// select can only be triggered by stopSignal or electionTimer.
+				responses = nil
+				continue
 			}
+
+			if resp.Term > c.raft.currentTerm {
+				return &ChangeStateEvent{
+					NextState: newFollower(c.raft),
+					Term:      resp.Term,
+				}
+			}
+
 			if resp.VoteGranted {
 				grantedCount += 1
 				majorityCnt := c.raft.majority()
 				c.raft.log().Info("checking promote condition", zap.Int("granted_count", grantedCount), zap.Int("majority_count", majorityCnt))
 				if grantedCount >= majorityCnt {
-					return true
+					return &ChangeStateEvent{
+						NextState: newMaster(c.raft),
+						Term:      c.raft.currentTerm,
+						VotedFor:  c.raft.serverID,
+					}
 				}
 			}
 		case <-c.stopSignal:
 			c.raft.log().Info("the candidate has received stop signal")
-			return false
+			return nil
 		case <-c.electionTimer.C:
 			c.raft.log().Info("candidate election timer timeout")
-			return false
+			return &ChangeStateEvent{
+				NextState: newCandidate(c.raft),
+				Term:      c.raft.currentTerm + 1,
+				VotedFor:  c.raft.serverID,
+			}
 		}
 	}
 }

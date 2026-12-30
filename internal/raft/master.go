@@ -101,7 +101,10 @@ func (m *Master) HandleVote(request protocol.VoteRequest) (*ChangeStateEvent, pr
 }
 
 func (m *Master) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
-	return nil, protocol.PreVoteResponse{}, nil
+	return nil, protocol.PreVoteResponse{
+		Term:    m.raft.currentTerm,
+		Granted: false,
+	}, nil
 }
 
 func (m *Master) maintainHeartBeat() {
