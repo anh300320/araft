@@ -23,7 +23,7 @@ func newPreCandidate(r *Raft) *PreCandidate {
 	return &PreCandidate{
 		raft:       r,
 		isRunning:  false,
-		transition: make(chan *ChangeStateEvent),
+		transition: make(chan *ChangeStateEvent, 1),
 		stopSignal: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -40,24 +40,11 @@ func (p *PreCandidate) run() {
 
 	p.raft.log().Info("pre-candidate running...")
 	responses := p.sendPreVoteRequests()
-	var nextState State
-	nextTerm := p.raft.currentTerm
-	if p.promoteToCandidate(responses) {
-		nextState = newCandidate(p.raft)
-		nextTerm = p.getHypotheticalTerm()
-	} else {
-		nextState = newFollower(p.raft)
-	}
-	changeStateEvent := &ChangeStateEvent{
-		NextState: nextState,
-		Term:      nextTerm,
-		VotedFor:  p.raft.serverID,
-	}
-	select {
-	case p.transition <- changeStateEvent:
-	case <-p.stopSignal:
-		p.raft.log().Info("pre-candidate stopped...")
-		return
+	if stateChangeEvent := p.handlePreVoteResponses(responses); stateChangeEvent != nil {
+		select {
+		case p.transition <- stateChangeEvent:
+		default:
+		}
 	}
 }
 
@@ -106,28 +93,46 @@ func (p *PreCandidate) sendPreVoteRequests() chan protocol.PreVoteResponse {
 	return responses
 }
 
-func (p *PreCandidate) promoteToCandidate(responses chan protocol.PreVoteResponse) bool {
+func (p *PreCandidate) handlePreVoteResponses(responses chan protocol.PreVoteResponse) *ChangeStateEvent {
 	successCount := 1
-	receivedCount := 0
 	electionTimer := time.NewTimer(p.raft.randomElectionTimeout())
+
 	for {
 		select {
 		case resp, ok := <-responses:
 			p.raft.log().Info("reponses channel status", zap.Bool("status", ok))
-			receivedCount += 1
+
+			if resp.Term > p.raft.currentTerm {
+				// Step down to be follower
+				return &ChangeStateEvent{
+					NextState: newFollower(p.raft),
+					Term:      resp.Term,
+				}
+			}
+
 			if resp.Granted {
 				successCount += 1
 				if successCount >= p.raft.majority() {
-					return true
+					return &ChangeStateEvent{
+						NextState: newCandidate(p.raft),
+						Term:      p.getHypotheticalTerm(),
+						VotedFor:  p.raft.serverID,
+					}
 				}
 			}
-			if receivedCount >= len(responses) {
-				return false
+			if !ok {
+				return &ChangeStateEvent{
+					NextState: newFollower(p.raft),
+					Term:      p.raft.currentTerm,
+				}
 			}
 		case <-p.stopSignal:
-			return false
+			return nil
 		case <-electionTimer.C:
-			return false
+			return &ChangeStateEvent{
+				NextState: newFollower(p.raft),
+				Term:      p.raft.currentTerm,
+			}
 		}
 	}
 }
@@ -158,7 +163,7 @@ func (p *PreCandidate) HandleVote(request protocol.VoteRequest) (*ChangeStateEve
 		}, nil
 	}
 
-	// Revert to follower if the Candidate's term >= self term.
+	// Revert to follower if the Candidate's term > self term.
 	if request.Term > p.raft.currentTerm {
 		nextState := newFollower(p.raft)
 		return &ChangeStateEvent{
@@ -187,7 +192,7 @@ func (p *PreCandidate) HandleVote(request protocol.VoteRequest) (*ChangeStateEve
 }
 
 func (p *PreCandidate) HandlePreVote(request protocol.PreVoteRequest) (*ChangeStateEvent, protocol.PreVoteResponse, error) {
-	isGreaterTerm := request.HypotheticalTerm >= p.raft.currentTerm
+	isGreaterTerm := request.HypotheticalTerm > p.raft.currentTerm
 
 	latestLogEntry := p.raft.latestLogEntry()
 	isLogUpToDate := latestLogEntry.Term < request.LastLogTerm ||

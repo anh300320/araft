@@ -173,8 +173,13 @@ func (r *Raft) handleChangeState(c *ChangeStateEvent) error {
 		r.votedFor = c.VotedFor
 	}
 
+	if err := r.flushState(); err != nil {
+		r.logger.Fatal("failed to flush node's state", zap.Error(err))
+		return err
+	}
+
 	r.state.Run()
-	return r.flushState()
+	return nil
 }
 
 func (r *Raft) flushState() error {
